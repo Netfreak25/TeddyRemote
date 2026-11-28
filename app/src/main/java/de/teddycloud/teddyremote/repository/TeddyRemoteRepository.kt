@@ -34,6 +34,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -53,6 +54,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.net.URI
@@ -287,12 +289,41 @@ class TeddyRemoteRepository(
         issueCommand(boxId, "playback:seek") { client -> client.seek(boxId, chapter, positionMs) }
     }
 
-    suspend fun resumePlayback(boxId: String) {
-        val target = playbackResume.beginResume(boxId) ?: return
-        val error = issueCommand(boxId, "playback:seek") { client ->
-            client.seek(boxId, target.chapter, target.positionMs)
+    suspend fun resumePlayback(boxId: String, automatic: Boolean = false) {
+        val token = connectionIntent.token()
+        try {
+            val model = if (automatic) verifiedAutoResumeModel(boxId) else box(boxId)
+            if (model == null || !connectionIntent.isCurrent(token)) return
+            val target = playbackResume.beginResume(boxId, model, automatic) ?: return
+            if (!connectionIntent.isCurrent(token)) return
+            val error = issueCommand(boxId, "playback:seek") { client ->
+                client.seek(boxId, target.chapter, target.positionMs)
+            }
+            if (error != null) playbackResume.resumeFailed(boxId, error)
+        } finally {
+            // New MQTT data cancels the observation job. Retry only an unsent, nonfailed offer.
+            if (automatic) withContext(NonCancellable) { playbackResume.deferAutomaticResume(boxId) }
         }
-        if (error != null) playbackResume.resumeFailed(boxId, error)
+    }
+
+    /** A single coherent HTTP snapshot verifies MQTT's independently arriving playback fields. */
+    private suspend fun verifiedAutoResumeModel(boxId: String): BoxUiModel? {
+        val client = api ?: return null
+        val token = connectionIntent.token()
+        if (!connectionIntent.isCurrent(token)) return null
+        val snapshot = try {
+            requireWifiAccess()
+            client.getBoxes().boxes.firstOrNull { it.id.equals(boxId, ignoreCase = true) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (connectionIntent.isCurrent(token) && api === client) {
+                playbackResume.resumeFailed(boxId, "Auto-Resume konnte nicht geprüft werden: ${error.userMessage()}")
+            }
+            return null
+        }
+        if (!connectionIntent.isCurrent(token) || api !== client) return null
+        return matchAutoResumeSnapshot(box(boxId), snapshot)
     }
 
     suspend fun declineResume(boxId: String) {
@@ -865,7 +896,7 @@ class TeddyRemoteRepository(
                     offerTimeoutMs = timeoutMinutes * MILLIS_PER_MINUTE,
                 ),
             )
-            autoResumeBoxes.forEach { resumePlayback(it) }
+            autoResumeBoxes.forEach { resumePlayback(it, automatic = true) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {

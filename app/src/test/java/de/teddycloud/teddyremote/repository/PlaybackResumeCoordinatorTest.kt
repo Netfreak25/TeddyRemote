@@ -23,6 +23,137 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlaybackResumeCoordinatorTest {
     @Test
+    fun `automatic resume requires agreement with the fresh HTTP snapshot`() = runTest {
+        val current = model(positionMs = 10_000L)
+        assertNotNull(matchAutoResumeSnapshot(current, current.box))
+        for (snapshot in listOf(
+            null,
+            current.box.copy(id = "other-box"),
+            current.box.copy(runtime = current.box.runtime.copy(online = false)),
+            current.box.copy(runtime = current.box.runtime.copy(playback = current.box.runtime.playback.copy(valid = false))),
+            model(ruid = OTHER_RUID, positionMs = 10_000L).box,
+            model(version = VERSION + 1, positionMs = 10_000L).box,
+            model(chapter = 1, positionMs = 10_000L).box,
+            model(status = "paused", positionMs = 10_000L).box,
+        )) assertNull(matchAutoResumeSnapshot(current, snapshot))
+        assertNull(matchAutoResumeSnapshot(null, current.box))
+    }
+
+    @Test
+    fun `box resumes saved chapter after offline without an automatic seek for any seconds difference`() = runTest {
+        for (position in listOf(0L, 40_000L, 165_000L)) {
+            val storage = FakePlaybackStorage(bookmark(chapter = 1, positionMs = 120_000L)).apply {
+                autoResumeRuids += RUID
+            }
+            val coordinator = coordinator(storage)
+            val offline = model(chapter = 1, positionMs = 120_000L).let {
+                it.copy(box = it.box.copy(runtime = it.box.runtime.copy(online = false)))
+            }
+            coordinator.observe(PROFILE, listOf(offline))
+
+            assertTrue(coordinator.observe(PROFILE, listOf(model(chapter = 1, positionMs = position))).isEmpty())
+            assertNull(coordinator.offers.value[BOX_ID])
+            assertNull(coordinator.beginResume(BOX_ID))
+        }
+    }
+
+    @Test
+    fun `a later chapter never offers to rewind to the saved chapter`() = runTest {
+        val storage = FakePlaybackStorage(bookmark(chapter = 0, positionMs = 120_000L)).apply {
+            autoResumeRuids += RUID
+        }
+        val coordinator = coordinator(storage)
+        assertTrue(coordinator.observe(PROFILE, listOf(model(chapter = 1, positionMs = 15_000L))).isEmpty())
+        assertNull(coordinator.offers.value[BOX_ID])
+        assertEquals(1, storage.bookmarks.getValue(KEY).chapter)
+    }
+
+    @Test
+    fun `resume targets chapter start and confirms the chapter without seconds`() = runTest {
+        val storage = FakePlaybackStorage(bookmark(chapter = 1, positionMs = 180_000L))
+        val coordinator = coordinator(storage)
+        coordinator.observe(PROFILE, listOf(model(chapter = 0, positionMs = 10_000L)))
+        assertEquals(ResumeTarget(1, 0L), coordinator.beginResume(BOX_ID))
+
+        coordinator.observe(PROFILE, listOf(model(chapter = 1, positionMs = 0L)))
+        assertNull(coordinator.offers.value[BOX_ID])
+    }
+
+    @Test
+    fun `missing start data defers resume until a complete playback observation arrives`() = runTest {
+        val storage = FakePlaybackStorage(bookmark(chapter = 1, positionMs = 120_000L)).apply {
+            autoResumeRuids += RUID
+        }
+        val coordinator = coordinator(storage)
+        val complete = model(positionMs = 10_000L)
+        val incomplete = complete.copy(box = complete.box.copy(runtime = complete.box.runtime.copy(
+            playback = complete.box.runtime.playback.copy(chapterUntilMs = null),
+        )))
+        assertTrue(coordinator.observe(PROFILE, listOf(incomplete)).isEmpty())
+        assertEquals(listOf(BOX_ID), coordinator.observe(PROFILE, listOf(complete)))
+    }
+
+    @Test
+    fun `native resume arriving after an offer cancels the obsolete jump`() = runTest {
+        val coordinator = coordinator(FakePlaybackStorage(bookmark(chapter = 1, positionMs = 120_000L)))
+        coordinator.observe(PROFILE, listOf(model(positionMs = 0L)))
+        assertNotNull(coordinator.offers.value[BOX_ID])
+
+        coordinator.observe(PROFILE, listOf(model(chapter = 1, positionMs = 165_000L)))
+        assertNull(coordinator.beginResume(BOX_ID))
+        assertNull(coordinator.offers.value[BOX_ID])
+    }
+
+    @Test
+    fun `verified native resume cancels a queued automatic command`() = runTest {
+        val storage = FakePlaybackStorage(bookmark(chapter = 1, positionMs = 120_000L)).apply {
+            autoResumeRuids += RUID
+        }
+        val coordinator = coordinator(storage)
+        assertEquals(listOf(BOX_ID), coordinator.observe(PROFILE, listOf(model(positionMs = 0L))))
+        assertNull(coordinator.beginResume(BOX_ID, model(chapter = 1, positionMs = 170_000L), automatic = true))
+        assertNull(coordinator.offers.value[BOX_ID])
+    }
+
+    @Test
+    fun `an earlier progressing chapter stays manual and invalid verification never sends`() = runTest {
+        val storage = FakePlaybackStorage(bookmark(chapter = 2, positionMs = 120_000L)).apply {
+            autoResumeRuids += RUID
+        }
+        val coordinator = coordinator(storage)
+        val earlier = model(chapter = 1, positionMs = 45_000L)
+        assertTrue(coordinator.observe(PROFILE, listOf(earlier)).isEmpty())
+        assertNotNull(coordinator.offers.value[BOX_ID])
+        assertNull(coordinator.beginResume(BOX_ID, earlier, automatic = true))
+        for (invalid in listOf(
+            earlier.copy(box = earlier.box.copy(runtime = earlier.box.runtime.copy(online = false))),
+            earlier.copy(box = earlier.box.copy(runtime = earlier.box.runtime.copy(
+                playback = earlier.box.runtime.playback.copy(valid = false),
+            ))),
+            model(ruid = OTHER_RUID, positionMs = 0L),
+            model(version = VERSION + 1, positionMs = 0L),
+        )) assertNull(coordinator.beginResume(BOX_ID, invalid, automatic = true))
+        assertEquals(ResumeTarget(2, 0L), coordinator.beginResume(BOX_ID, earlier))
+    }
+
+    @Test
+    fun `deferred incomplete verification waits for the next observation and retries only once`() = runTest {
+        val storage = FakePlaybackStorage(bookmark(positionMs = 120_000L)).apply { autoResumeRuids += RUID }
+        val coordinator = coordinator(storage)
+        val complete = model(positionMs = 0L)
+        assertEquals(listOf(BOX_ID), coordinator.observe(PROFILE, listOf(complete)))
+        val incomplete = complete.copy(box = complete.box.copy(runtime = complete.box.runtime.copy(
+            playback = complete.box.runtime.playback.copy(chapterUntilMs = null),
+        )))
+        assertNull(coordinator.beginResume(BOX_ID, incomplete, automatic = true))
+        coordinator.deferAutomaticResume(BOX_ID)
+        assertEquals(listOf(BOX_ID), coordinator.observe(PROFILE, listOf(complete)))
+        assertEquals(ResumeTarget(1, 0L), coordinator.beginResume(BOX_ID, complete, automatic = true))
+        assertTrue(coordinator.observe(PROFILE, listOf(complete)).isEmpty())
+        assertNull(coordinator.beginResume(BOX_ID, complete, automatic = true))
+    }
+
+    @Test
     fun `first observed position is stored immediately without a temporary offer`() = runTest {
         val storage = FakePlaybackStorage()
         val coordinator = coordinator(storage)
@@ -110,8 +241,8 @@ class PlaybackResumeCoordinatorTest {
         val nextVersionKey = PlaybackBookmarkKey(PROFILE, RUID, VERSION + 1)
         val otherRuidKey = PlaybackBookmarkKey(PROFILE, OTHER_RUID, VERSION)
         val storage = FakePlaybackStorage(
-            bookmark(key = nextVersionKey, positionMs = 120_000L),
-            bookmark(key = otherRuidKey, positionMs = 120_000L),
+            bookmark(key = nextVersionKey, chapter = 1, positionMs = 120_000L),
+            bookmark(key = otherRuidKey, chapter = 1, positionMs = 120_000L),
         ).apply {
             autoResumeRuids += RUID
         }
@@ -167,7 +298,7 @@ class PlaybackResumeCoordinatorTest {
     }
 
     @Test
-    fun `resume clears only after the requested chapter position is observed`() = runTest {
+    fun `resume clears after the requested chapter is observed`() = runTest {
         val storage = FakePlaybackStorage(bookmark(chapter = 1, positionMs = 90_000L))
         val coordinator = coordinator(storage)
         coordinator.observe(PROFILE, listOf(model(chapter = 0, positionMs = 10_000L)))
@@ -199,7 +330,7 @@ class PlaybackResumeCoordinatorTest {
     fun `completed content removes an unanswered resume offer`() = runTest {
         val storage = FakePlaybackStorage(bookmark(chapter = 1, positionMs = 60_000L))
         val coordinator = coordinator(storage)
-        coordinator.observe(PROFILE, listOf(model(chapter = 1, positionMs = 300_000L)))
+        coordinator.observe(PROFILE, listOf(model(chapter = 0, positionMs = 10_000L)))
         assertNotNull(coordinator.offers.value[BOX_ID])
 
         coordinator.observe(PROFILE, listOf(model(status = "stopped", chapter = 1, positionMs = 300_000L)))
@@ -271,7 +402,7 @@ class PlaybackResumeCoordinatorTest {
 
     private fun bookmark(
         key: PlaybackBookmarkKey = KEY,
-        chapter: Int = 0,
+        chapter: Int = 1,
         positionMs: Long,
     ) = PlaybackBookmark(
         key = key,

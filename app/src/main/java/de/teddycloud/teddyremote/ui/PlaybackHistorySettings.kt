@@ -65,6 +65,7 @@ internal fun PlaybackHistorySettings(
                 HorizontalDivider()
                 Text("Auto-Resume pro Tonie", style = MaterialTheme.typography.titleSmall)
                 Text("Die Einstellung gilt anhand der RUID auch nach einem Content- oder Versionswechsel.", style = MaterialTheme.typography.bodySmall)
+                Text("Startet der Inhalt wieder im ersten Kapitel, wird zum Anfang des gespeicherten Kapitels gesprungen. Läuft dieses oder ein späteres Kapitel bereits, greift die Automatik nicht ein.", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },

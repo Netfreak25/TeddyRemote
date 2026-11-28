@@ -640,10 +640,14 @@ private fun ResumePlaybackOffer(
                 Icon(Icons.Rounded.Restore, null)
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("Weiterhören?", style = MaterialTheme.typography.titleSmall)
+                    Text("Bei Kapitel ${offer.chapter + 1} fortsetzen?", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "${offer.chapterTitle} · ${PlaybackProgress.formatTime(offer.positionMs)}",
+                        offer.chapterTitle,
                         style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        "Kapitel startet am Anfang. Zuletzt gehört: ${PlaybackProgress.formatTime(offer.positionMs)}",
+                        style = MaterialTheme.typography.bodySmall,
                     )
                     if (offer.contentTitle.isNotBlank()) {
                         Text(
@@ -670,7 +674,7 @@ private fun ResumePlaybackOffer(
                     if (offer.pending) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
-                        Text("Fortsetzen")
+                        Text("Zum Kapitelanfang")
                     }
                 }
             }

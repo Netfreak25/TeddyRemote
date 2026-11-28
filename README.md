@@ -124,6 +124,13 @@ Fehlt die externe Release-Konfiguration, signiert Gradle den lokalen Release-Bui
 
 ## Entwicklungsstatus
 
+### 0.1.34
+
+- Auto-Resume vergleicht Kapitel statt Sekunden: Setzt die Box selbst im gespeicherten oder einem späteren Kapitel fort, sendet die App keinen Sprungbefehl. Das vermeidet einen erneuten Kapitelstart nach dem Einschalten der Box.
+- Nur ein Neustart im ersten Kapitel kann automatisch zum gespeicherten späteren Kapitel springen. Vorher wird der aktuelle Zustand einmal per HTTP abgeglichen; unvollständige oder widersprüchliche Meldungen lösen keinen Befehl aus. Andere frühere Kapitel bleiben ein manuelles Angebot.
+- Fortsetzen springt ausdrücklich zum Kapitelanfang (`ms: 0`) und wird anhand des erreichten Kapitels bestätigt. Die gespeicherte Sekundenposition bleibt eine Verlaufsinformation; die Anzeige verspricht kein sekundengenaues Fortsetzen. Der normale manuelle Seek-Regler bleibt unverändert.
+- Antwortfrist, Ablehnen, pro-Tonie-Automatik und der Schutz des alten Speicherstands bei einem Toniewechsel bleiben erhalten. Keine Änderung an TeddyCloud oder dem gespeicherten Verlaufsformat.
+
 ### 0.1.33
 
 - **Einstellungen → Updates** prüft auf Knopfdruck die neueste reguläre GitHub-Release von `Netfreak25/TeddyRemote`. Es gibt keine automatische Suche, keinen Hintergrunddienst und keine automatischen Installationen.

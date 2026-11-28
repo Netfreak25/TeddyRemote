@@ -7,6 +7,7 @@ import de.teddycloud.teddyremote.model.PlaybackBookmarkKey
 import de.teddycloud.teddyremote.model.PlaybackPosition
 import de.teddycloud.teddyremote.model.PlaybackPositionCalculator
 import de.teddycloud.teddyremote.model.ResumeOffer
+import de.teddycloud.teddyremote.model.TonieboxDto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,12 +17,23 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlin.math.abs
 
 internal data class ResumeTarget(
     val chapter: Int,
     val positionMs: Long,
 )
+
+/** A mismatched HTTP/MQTT frame is inconclusive, not permission to move the box. */
+internal fun matchAutoResumeSnapshot(current: BoxUiModel?, snapshot: TonieboxDto?): BoxUiModel? {
+    if (current == null || snapshot == null || !current.box.id.equals(snapshot.id, ignoreCase = true)) return null
+    val live = current.box.runtime.playback
+    val verified = snapshot.runtime.playback
+    if (!current.box.runtime.online || !snapshot.runtime.online || !live.valid || !verified.valid ||
+        !live.isPlaying || !verified.isPlaying || !live.ruid.equals(verified.ruid, ignoreCase = true) ||
+        live.contentVersion != verified.contentVersion || live.chapter != verified.chapter
+    ) return null
+    return current.copy(box = snapshot)
+}
 
 internal data class PlaybackResumePolicy(
     val offerTimeoutMs: Long = DEFAULT_OFFER_TIMEOUT_MS,
@@ -85,6 +97,11 @@ internal class PlaybackResumeCoordinator(
                 if (offer.autoResumeRequested || offer.pendingSinceEpochMs != null || offer.error != null) {
                     return@forEach
                 }
+                // Automatic recovery is only for content that restarted at its first chapter.
+                // An earlier, but already progressing chapter remains a manual offer.
+                if (session.lastPosition?.chapter != FIRST_CHAPTER ||
+                    latestBoxes[boxId]?.box?.runtime?.playback?.isPlaying != true
+                ) return@forEach
                 if (!storage.isAutoResumeEnabled(session.key.ruid)) return@forEach
                 session.offer = offer.copy(autoResumeRequested = true)
                 autoResumeBoxes += boxId
@@ -101,15 +118,45 @@ internal class PlaybackResumeCoordinator(
         }
     }
 
-    suspend fun beginResume(boxId: String): ResumeTarget? = mutex.withLock {
+    /** Rechecks the current chapter before sending; seconds are history, not a supported resume target. */
+    suspend fun beginResume(
+        boxId: String,
+        model: BoxUiModel? = null,
+        automatic: Boolean = false,
+    ): ResumeTarget? = mutex.withLock {
         val session = sessions[boxId.uppercase()] ?: return@withLock null
+        val observed = model ?: latestBoxes[boxId.uppercase()]
+        if (observed == null || !observed.box.runtime.online || observed.playbackKey(session.key.profileId) != session.key) {
+            return@withLock null
+        }
+        val now = nowEpochMillis()
+        // A newer local observation may have arrived while the HTTP verification was in flight.
+        updatePositionLocked(session, latestBoxes[boxId.uppercase()], now)
+        reconcileOfferLocked(session, now)
+        if (session.offer == null) return@withLock null
+        updatePositionLocked(session, observed, now)
+        reconcileOfferLocked(session, now)
+        val current = session.lastPosition ?: return@withLock null
         val offer = session.offer ?: return@withLock null
+        if (offer.pendingSinceEpochMs != null) return@withLock null
+        if (automatic && (current.chapter != FIRST_CHAPTER || !observed.box.runtime.playback.isPlaying)) {
+            return@withLock null
+        }
         session.offer = offer.copy(
-            pendingSinceEpochMs = nowEpochMillis(),
+            pendingSinceEpochMs = now,
             error = null,
         )
         publishOffersLocked()
-        ResumeTarget(offer.bookmark.chapter, offer.bookmark.positionMs)
+        ResumeTarget(offer.bookmark.chapter, 0L)
+    }
+
+    /** Incomplete/contradictory observations may be retried by the next normal state update, never a loop. */
+    suspend fun deferAutomaticResume(boxId: String) = mutex.withLock {
+        val session = sessions[boxId.uppercase()] ?: return@withLock
+        val offer = session.offer ?: return@withLock
+        if (offer.pendingSinceEpochMs == null && offer.error == null) {
+            session.offer = offer.copy(autoResumeRequested = false)
+        }
     }
 
     suspend fun resumeFailed(boxId: String, message: String) {
@@ -144,7 +191,7 @@ internal class PlaybackResumeCoordinator(
             val now = nowEpochMillis()
             sessions.forEach { (boxId, session) ->
                 updatePositionLocked(session, latestBoxes[boxId], now)
-                confirmPendingSeekLocked(session, now)
+                reconcileOfferLocked(session, now)
 
                 val offer = session.offer
                 if (offer != null && now >= offer.expiresAtEpochMs) {
@@ -198,7 +245,7 @@ internal class PlaybackResumeCoordinator(
 
         val previousStatus = existing.lastStatus
         updatePositionLocked(existing, model, now)
-        confirmPendingSeekLocked(existing, now)
+        reconcileOfferLocked(existing, now)
         val status = model.box.runtime.playback.status
         when {
             status.equals(STATUS_PLAYING, ignoreCase = true) && !existing.hasPlayed -> {
@@ -223,16 +270,17 @@ internal class PlaybackResumeCoordinator(
     }
 
     private suspend fun startPlaybackLocked(session: PlaybackSession, now: Long, offerTimeoutMs: Long) {
+        // Do not consume the first-play decision before chapter and position are available.
+        val current = session.lastPosition ?: return
         session.hasPlayed = true
         session.lastSavedAtEpochMs = now
         if (session.offer != null) {
             saveCurrentLocked(session, now)
             return
         }
-        val current = session.lastPosition ?: return
         storage.rememberTonie(session.key.ruid, current.contentTitle, now)
         val bookmark = storage.find(session.key)
-        if (bookmark != null && bookmark.isWorthOffering() && current.differsMeaningfullyFrom(bookmark)) {
+        if (bookmark != null && current.chapter < bookmark.chapter) {
             session.offer = PendingResumeOffer(
                 bookmark = bookmark,
                 expiresAtEpochMs = now + offerTimeoutMs,
@@ -259,8 +307,10 @@ internal class PlaybackResumeCoordinator(
     }
 
     private fun updatePositionLocked(session: PlaybackSession, model: BoxUiModel?, now: Long) {
+        session.lastPosition = null
         if (model == null || model.playbackKey(session.key.profileId) != session.key) return
-        val chapter = model.box.runtime.playback.chapter ?: return
+        if (!model.box.runtime.playback.valid) return
+        val chapter = model.box.runtime.playback.chapter?.takeIf { it >= FIRST_CHAPTER } ?: return
         val track = model.metadata?.playlist?.firstOrNull { it.index == chapter }
         val progress = PlaybackPositionCalculator.calculate(
             playback = model.box.runtime.playback,
@@ -281,19 +331,16 @@ internal class PlaybackResumeCoordinator(
         if (lastChapter == chapter && progress.remainingMs == 0L) session.reachedEnd = true
     }
 
-    private suspend fun confirmPendingSeekLocked(session: PlaybackSession, now: Long) {
+    private suspend fun reconcileOfferLocked(session: PlaybackSession, now: Long) {
         val offer = session.offer ?: return
-        val pendingSince = offer.pendingSinceEpochMs ?: return
         val current = session.lastPosition
-        if (
-            current != null &&
-            current.chapter == offer.bookmark.chapter &&
-            abs(current.progress.positionMs - offer.bookmark.positionMs) <= SEEK_CONFIRM_TOLERANCE_MS
-        ) {
+        // Native resume (or normal progress) takes precedence, even before our command was sent.
+        if (current != null && current.chapter >= offer.bookmark.chapter) {
             storage.upsert(current.toBookmark(session.key, now))
             session.offer = null
             session.lastSavedAtEpochMs = now
-        } else if (now - pendingSince >= SEEK_CONFIRM_TIMEOUT_MS) {
+            publishOffersLocked()
+        } else if (offer.pendingSinceEpochMs != null && now - offer.pendingSinceEpochMs >= SEEK_CONFIRM_TIMEOUT_MS) {
             session.offer = offer.copy(
                 pendingSinceEpochMs = null,
                 error = "Fortsetzen wurde von der Box nicht bestätigt",
@@ -349,13 +396,7 @@ internal class PlaybackResumeCoordinator(
             chapterTitle = chapterTitle,
             updatedAtEpochMs = now,
         )
-
-        fun differsMeaningfullyFrom(bookmark: PlaybackBookmark): Boolean =
-            chapter != bookmark.chapter || abs(progress.positionMs - bookmark.positionMs) >= RESUME_DIFFERENCE_MS
     }
-
-    private fun PlaybackBookmark.isWorthOffering(): Boolean =
-        chapter > 0 || positionMs >= MIN_RESUME_POSITION_MS
 
     private fun BoxUiModel.playbackKey(profileId: String): PlaybackBookmarkKey? {
         val playback = box.runtime.playback
@@ -370,9 +411,7 @@ internal class PlaybackResumeCoordinator(
         const val STATUS_PAUSED = "paused"
         const val STATUS_STOPPED = "stopped"
         const val SAVE_INTERVAL_MS = 60_000L
-        const val RESUME_DIFFERENCE_MS = 30_000L
-        const val MIN_RESUME_POSITION_MS = 30_000L
-        const val SEEK_CONFIRM_TOLERANCE_MS = 15_000L
+        const val FIRST_CHAPTER = 0
         const val SEEK_CONFIRM_TIMEOUT_MS = 5_000L
         const val TICK_INTERVAL_MS = 5_000L
     }
